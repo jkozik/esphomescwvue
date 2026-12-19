@@ -1,0 +1,16 @@
+# Secrets: never commit
+config/secrets.yaml
+.env
+# ESPHome build output and caches (rebuildable)
+config/.esphome/
+.cache/
+*.bin
+# local backups
+*.pre-*
+*.backup
+# ESPHome Device Builder local state
+config/.device-builder*
+config/.receiver_peers.json
+config/.offloader_pairings.json
+# radar frames (regenerated every few minutes)
+radar/www/

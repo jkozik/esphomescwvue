@@ -1,0 +1,87 @@
+name: "esphomescwvue"
+
+# ESPHome dashboard + compiler and the KTBW radar loop for the Sanibel Tab5
+# weather dashboard (sancapweather.com data). Runs on osprey (Florida LAN).
+# Standalone: removing it is just
+#   docker compose down && rm -rf ~/projects/esphomescwvue
+# and nothing in osprey-mqtt / homeassistant / tessera depends on it.
+# Naperville's twin is jkozik/esphome on 192.168.100.174.
+#
+# NOT STARTED YET (2026-12-19). See NOTES.md "Resume in Florida" for the order:
+# osprey needs more RAM before the esphome container may compile.
+
+services:
+  esphome:
+    image: esphome/esphome:2026.11.2   # pinned, same as Naperville; upgrade deliberately
+    container_name: esphome
+    restart: unless-stopped
+    network_mode: host                # dashboard on :6052, mDNS device discovery, OTA uploads
+    # The whole project is mounted (not just ./config) so the dashboard sees
+    # config/ is inside THIS git repo (otherwise Device Builder git-inits its
+    # own "version history" repo in config/).
+    command: ["dashboard", "/project/config"]
+    working_dir: /project
+    volumes:
+      - ./:/project                   # config/ = device YAML + secrets.yaml (gitignored)
+      - esphome-cache:/root/.cache    # ESP-IDF toolchains + build cache (~4 GB, rebuildable)
+    environment:
+      - TZ=America/New_York
+      - GIT_CONFIG_COUNT=1
+      - GIT_CONFIG_KEY_0=safe.directory
+      - GIT_CONFIG_VALUE_0=/project
+    # osprey also runs Home Assistant. One ESP-IDF source file needs ~1.4 GB
+    # to compile (Tessera hit this 2026-11-19), so the VM needs ~6 GB first.
+    # The caps keep a compile from starving Home Assistant.
+    cpus: 1.5
+    mem_limit: 3g
+    memswap_limit: 3g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # NWS KTBW (Tampa Bay) radar loop -> JPEG frames for the Tab5 (LAN only).
+  # Back out: docker compose stop radar-fetch radar-web
+  radar-fetch:
+    build: ./radar
+    container_name: radar-fetch
+    restart: unless-stopped
+    volumes:
+      - ./radar/www:/www
+    env_file: .env                    # MQTT_USER / MQTT_PASSWORD (gitignored)
+    environment:
+      - TZ=America/New_York
+      - MQTT_HOST=192.168.0.28
+      - RADAR_SITE=KTBW
+      - RADAR_LAT=27.7055
+      - RADAR_LON=-82.4017
+      # red "home" dot: the station location from weewx-scw's weewx.conf
+      # (already public on the website). Remove both lines to drop the dot.
+      - MARKER_LAT=26.4686
+      - MARKER_LON=-82.16
+      - MARKER_RADIUS=6
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  radar-web:
+    image: nginx:1.27-alpine
+    container_name: radar-web
+    restart: unless-stopped
+    ports:
+      - "192.168.0.28:8097:80"        # LAN only: http://192.168.0.28:8097/frame0.jpg ...
+    volumes:
+      - ./radar/www:/usr/share/nginx/html:ro
+    mem_limit: 64m
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+volumes:
+  esphome-cache:

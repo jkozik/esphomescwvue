@@ -1,0 +1,977 @@
+# M5Stack Tab5 weather dashboard -- Sanibel (sancapweather.com).
+# Landscape 1280x720: KTBW radar on the left, big outside temp + rain today on
+# the right with small tiles. Data: weewx-scw's weather/scw/loop JSON (one
+# message every 10 s, bridged from Naperville to osprey's Mosquitto).
+#
+# Copied 2026-12-19 from jkozik/esphome config/tab5-weather.yaml (Naperville,
+# main 9fe54c1: battery charging fix + NWS credit). Differences:
+#   - data from one JSON message instead of one topic per value
+#   - MQTT login (osprey's broker has auth + ACL)
+#   - UV index + solar radiation tiles (Ambient WS2000 via weewx-scw);
+#     sunrise/sunset moved to a footer line to make room
+#   - barometer trend computed on the Tab5 (3 h), Naperville gets it from tab5mqtt
+#   - freshness from the message's own dateTime (the loop message is retained)
+#   - Eastern time, Sanibel lat/lon, KTBW radar from osprey
+#
+# Hardware revision: Tab5 units made after 2025-10-14 use one ST7123 (or ST7121)
+# chip for display AND touch. Units bought Nov 2026 should be that revision.
+# The label on the back (above the Espressif logo) names the chip.
+#   - touch works but screen black  -> change display model ST7123 <-> ST7121
+#   - original GT911/ILI9881C unit  -> model M5STACK-TAB5 + gt911 touchscreen
+# Base pins from https://devices.esphome.io/devices/m5stack-tab5/
+
+substitutions:
+  name: tab5-sancap
+  friendly_name: Tab5 Sanibel
+  mqtt_broker: 192.168.0.28           # osprey Mosquitto (LAN)
+  radar_base: http://192.168.0.28:8097 # osprey radar-web
+  # Back label of THIS Tab5 names the chip. Black screen but touch works ->
+  # switch to M5STACK-TAB5-ST7123 and rebuild.
+  display_model: M5STACK-TAB5-ST7121
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  variant: esp32p4
+  cpu_frequency: 360MHz   # 400MHz is flagged experimental/may not boot
+  # This Tab5's P4 is chip revision v1.3 (esptool, 2026-11-18, see
+  # ~/projects/tessera/factory-backup/README.md on osprey). Anything below
+  # rev3 must be built as an 'engineering sample' or the firmware won't run.
+  engineering_sample: true
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    advanced:
+      enable_idf_experimental_features: true
+
+psram:
+  mode: hex
+  speed: 200MHz
+
+# WiFi lives on the ESP32-C6, reached over SDIO.
+esp32_hosted:
+  variant: esp32c6
+  clk_pin: GPIO12
+  cmd_pin: GPIO13
+  d0_pin: GPIO11
+  d1_pin: GPIO10
+  d2_pin: GPIO9
+  d3_pin: GPIO8
+  reset_pin: GPIO15
+  slot: 1
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Tab5-Sanibel Fallback"
+    password: !secret ota_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# After 3 boots that never finish starting up (e.g. a display hang + power
+# cycle), come up in safe mode: WiFi + OTA only, so a fix can be sent wirelessly.
+safe_mode:
+  num_attempts: 3
+
+mqtt:
+  broker: ${mqtt_broker}
+  username: !secret mqtt_username   # osprey ACL: read weather/scw/# + radar/#, write tab5-sancap/#
+  password: !secret mqtt_password
+  discovery: false          # don't announce entities; we only subscribe
+  topic_prefix: ${name}
+  # weewx-scw publishes everything in one JSON message every 10 s (values are
+  # strings). Hand each value to an internal template sensor below, whose
+  # on_value updates the screen exactly as the Naperville build does.
+  on_json_message:
+    topic: weather/scw/loop
+    then:
+      - lambda: |-
+          // value as float, or NAN if missing / empty / not a number
+          auto num = [&](const char *k) -> float {
+            JsonVariantConst v = x[k];
+            if (v.isNull()) return NAN;
+            if (v.is<const char *>()) {
+              const char *s = v.as<const char *>();
+              char *end = nullptr;
+              float f = s ? strtof(s, &end) : NAN;
+              return (s && end != s) ? f : NAN;
+            }
+            return v.as<float>();
+          };
+          float t = num("dateTime");
+          if (!isnan(t)) id(wx_datetime).publish_state(t);
+          float f;
+          if (!isnan(f = num("outTemp")))     id(out_temp).publish_state(f);
+          if (!isnan(f = num("dayRain")))     id(day_rain).publish_state(f);
+          if (!isnan(f = num("rainRate")))    id(rain_rate).publish_state(f);
+          if (!isnan(f = num("windSpeed")))   id(wind_speed).publish_state(f);
+          if (!isnan(f = num("outHumidity"))) id(out_hum).publish_state(f);
+          if (!isnan(f = num("inTemp")))      id(in_temp).publish_state(f);
+          if (!isnan(f = num("barometer")))   id(baro).publish_state(f);
+          if (!isnan(f = num("UV")))          id(uv_index).publish_state(f);
+          if (!isnan(f = num("radiation")))   id(solar).publish_state(f);
+
+i2c:
+  - id: bsp_bus
+    sda: GPIO31
+    scl: GPIO32
+    frequency: 400kHz
+
+esp_ldo:
+  - voltage: 2.5V
+    channel: 3
+
+pi4ioe5v6408:
+  - id: pi4ioe1
+    address: 0x43   # 4: lcd reset, 5: touch reset
+  - id: pi4ioe2
+    address: 0x44   # 0: wifi (C6) power
+
+switch:
+  - platform: gpio
+    id: wifi_power
+    name: "WiFi Power"
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 0
+    restore_mode: ALWAYS_ON
+  # Battery charging, set exactly as M5Stack's factory demo does at boot
+  # (M5Tab5-UserDemo hal_esp32.cpp: setChargeQcEnable(true), then
+  # setChargeEnable(true)). Quick charge ON = P5 driven LOW. Tested
+  # 2026-12-13: with P5 HIGH (quick charge off) or P5 left unconfigured,
+  # the charger charged nothing (0 A, CHG_STAT blinking) on every adapter;
+  # the factory firmware (P5 low) charged the NP-F550 at 0.92 A.
+  # Declared before charge_enable so P5 is set first, as in the factory code.
+  - platform: gpio
+    id: quick_charge
+    name: "Quick Charge"
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 5
+      inverted: true
+    restore_mode: ALWAYS_ON
+  - platform: gpio
+    id: charge_enable
+    name: "Charge Enable"
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 7
+    restore_mode: ALWAYS_ON
+  # USB5V_EN: M5Stack's own code (factory BSP and M5Unified) keeps this high;
+  # the ESPHome driver's reset leaves it low
+  - platform: gpio
+    id: usb_5v_power
+    name: "USB 5V Enable"
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 3
+    restore_mode: ALWAYS_ON
+
+binary_sensor:
+  - platform: gpio
+    id: charging
+    name: "Charging"
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 6
+      mode: INPUT_PULLDOWN
+
+output:
+  - platform: ledc
+    pin: GPIO22
+    id: backlight_pwm
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    name: "Display Backlight"
+    id: backlight
+    restore_mode: ALWAYS_ON
+
+display:
+  - platform: mipi_dsi
+    id: tab5_display
+    model: ${display_model}
+    dimensions:
+      width: 720
+      height: 1280
+    reset_pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 4
+
+touchscreen:
+  - platform: st7123
+    id: touch
+    interrupt_pin: GPIO23
+
+# ---------------------------------------------------------------------------
+# Time + sun (sunrise/sunset computed on the Tab5, no network needed for sun)
+# ---------------------------------------------------------------------------
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: America/New_York
+    servers: [0.pool.ntp.org, 1.pool.ntp.org, 2.pool.ntp.org]
+    on_time:
+      - seconds: 0
+        then:
+          - script.execute: update_clock
+    on_time_sync:
+      - script.execute: update_clock
+
+sun:
+  id: sun_calc
+  latitude: 26.47
+  longitude: -82.16
+
+# ---------------------------------------------------------------------------
+# Radar: 10 JPEG frames of the NWS KTBW loop, served on the LAN by the
+# radar-fetch/radar-web containers (../radar). Downloaded one after another
+# whenever radar/updated changes on MQTT. While frames download, the screen
+# shows a frame that is NOT being replaced (re-downloading may move its memory).
+# ---------------------------------------------------------------------------
+http_request:
+  timeout: 15s
+
+image:
+  - platform: online_image
+    id: radar_f0
+    url: ${radar_base}/frame0.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - component.update: radar_f1
+    on_error:
+      - component.update: radar_f1
+  - platform: online_image
+    id: radar_f1
+    url: ${radar_base}/frame1.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - component.update: radar_f2
+    on_error:
+      - component.update: radar_f2
+  - platform: online_image
+    id: radar_f2
+    url: ${radar_base}/frame2.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - component.update: radar_f3
+    on_error:
+      - component.update: radar_f3
+  - platform: online_image
+    id: radar_f3
+    url: ${radar_base}/frame3.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - component.update: radar_f4
+    on_error:
+      - component.update: radar_f4
+  - platform: online_image
+    id: radar_f4
+    url: ${radar_base}/frame4.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - component.update: radar_f5
+    on_error:
+      - component.update: radar_f5
+  - platform: online_image
+    id: radar_f5
+    url: ${radar_base}/frame5.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - component.update: radar_f6
+    on_error:
+      - component.update: radar_f6
+  - platform: online_image
+    id: radar_f6
+    url: ${radar_base}/frame6.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - component.update: radar_f7
+    on_error:
+      - component.update: radar_f7
+  - platform: online_image
+    id: radar_f7
+    url: ${radar_base}/frame7.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - component.update: radar_f8
+    on_error:
+      - component.update: radar_f8
+  - platform: online_image
+    id: radar_f8
+    url: ${radar_base}/frame8.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - lambda: 'lv_image_set_src(id(radar_img), id(radar_f8)->get_lv_image_dsc());'
+      - component.update: radar_f9
+    on_error:
+      - lambda: 'lv_image_set_src(id(radar_img), id(radar_f8)->get_lv_image_dsc());'
+      - component.update: radar_f9
+  - platform: online_image
+    id: radar_f9
+    url: ${radar_base}/frame9.jpg
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    on_download_finished:
+      - script.execute: radar_refresh_done
+    on_error:
+      - script.execute: radar_refresh_done
+
+globals:
+  - id: radar_busy          # frames are downloading: animation paused
+    type: bool
+    initial_value: 'false'
+  - id: radar_loaded        # at least one full set of frames downloaded
+    type: bool
+    initial_value: 'false'
+  - id: radar_frame
+    type: int
+    initial_value: '9'
+  - id: radar_hold          # ticks left to pause on the newest frame
+    type: int
+    initial_value: '0'
+  - id: radar_n
+    type: int
+    initial_value: '10'
+  - id: radar_ts            # epoch of the loop on screen (radar/updated)
+    type: uint32_t
+    initial_value: '0'
+  - id: radar_pending_ts    # epoch of the loop being downloaded
+    type: uint32_t
+    initial_value: '0'
+  - id: last_wx_epoch       # dateTime inside the newest weather/scw/loop message
+    type: uint32_t
+    initial_value: '0'
+  - id: last_uv_ms          # millis() when UV/radiation last arrived (0 = never)
+    type: uint32_t
+    initial_value: '0'
+
+script:
+  - id: radar_refresh
+    mode: single            # a refresh already running picks up the newest files anyway
+    then:
+      - lambda: |-
+          id(radar_busy) = true;
+          // show the newest frame while frames 0..8 are replaced
+          lv_image_set_src(id(radar_img), id(radar_f9)->get_lv_image_dsc());
+      - component.update: radar_f0
+
+  - id: radar_refresh_done
+    then:
+      - lambda: |-
+          id(radar_busy) = false;
+          id(radar_ts) = id(radar_pending_ts);
+          id(radar_frame) = id(radar_n) - 1;
+          id(radar_hold) = 7;
+          if (!id(radar_loaded)) {
+            id(radar_loaded) = true;
+            lv_obj_remove_flag(id(radar_img), LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(id(lbl_radar_wait), LV_OBJ_FLAG_HIDDEN);
+          }
+          auto t = ESPTime::from_epoch_local(id(radar_ts));
+          int h = t.hour % 12; if (h == 0) h = 12;
+          char buf[48];
+          snprintf(buf, sizeof(buf), "NWS loop of %d:%02d %s", h, t.minute, t.hour < 12 ? "AM" : "PM");
+          lv_label_set_text(id(lbl_radar_caption), buf);
+          lv_obj_set_style_text_color(id(lbl_radar_caption), lv_color_hex(0x6A7A8A), 0);
+
+  - id: update_clock
+    then:
+      - lambda: |-
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) return;
+          int h = t.hour % 12; if (h == 0) h = 12;
+          char buf[16];
+          snprintf(buf, sizeof(buf), "%d:%02d %s", h, t.minute, t.hour < 12 ? "AM" : "PM");
+          lv_label_set_text(id(lbl_clock), buf);
+          lv_label_set_text(id(lbl_date), t.strftime("%a %b %d").c_str());
+
+  - id: update_sun_line
+    then:
+      - lambda: |-
+          auto trim = [](std::string s) { if (!s.empty() && s[0] == '0') s.erase(0, 1); return s; };
+          std::string up = id(sunrise_txt).has_state() ? trim(id(sunrise_txt).state) : "--";
+          std::string dn = id(sunset_txt).has_state() ? trim(id(sunset_txt).state) : "--";
+          std::string line = "SUNRISE " + up + "    SUNSET " + dn;
+          lv_label_set_text(id(lbl_sun), line.c_str());
+
+# ---------------------------------------------------------------------------
+# Fonts (Roboto from Google Fonts, downloaded at compile time)
+# Big fonts carry only the glyphs they need, to save flash.
+# ---------------------------------------------------------------------------
+font:
+  - file: { type: gfonts, family: Roboto, weight: 500 }
+    id: f_temp
+    size: 170
+    glyphs: "0123456789.-"
+    bpp: 4
+  - file: { type: gfonts, family: Roboto, weight: 500 }
+    id: f_rain
+    size: 110
+    glyphs: "0123456789.-"
+    bpp: 4
+  - file: { type: gfonts, family: Roboto, weight: 400 }
+    id: f_unit
+    size: 56
+    glyphs: "°Fin"
+    bpp: 4
+  - file: { type: gfonts, family: Roboto, weight: 500 }
+    id: f_value
+    size: 40
+    bpp: 4
+  - file: { type: gfonts, family: Roboto, weight: 400 }
+    id: f_mid
+    size: 28
+    bpp: 4
+  - file: { type: gfonts, family: Roboto, weight: 400 }
+    id: f_header
+    size: 24
+    bpp: 4
+  - file: { type: gfonts, family: Roboto, weight: 500 }
+    id: f_label
+    size: 20
+    bpp: 4
+  - file: { type: gfonts, family: Roboto, weight: 400 }
+    id: f_small             # NWS credit line under the radar
+    size: 16
+    bpp: 4
+  - file: { type: gfonts, family: Roboto, weight: 400 }
+    id: f_solar_unit        # "W/m²" next to the solar value (² isn't in the default glyphs)
+    size: 22
+    glyphs: "W/m²"
+    bpp: 4
+
+# ---------------------------------------------------------------------------
+# Data: weewx-scw's weather/scw/loop JSON (US units), unpacked by
+# mqtt: on_json_message above into these internal template sensors.
+# ---------------------------------------------------------------------------
+sensor:
+  # INA226 battery monitor (I2C 0x41). Current: positive = discharging,
+  # negative = charging. Published to MQTT under tab5-sancap/sensor/...
+  - platform: ina226
+    i2c_id: bsp_bus
+    address: 0x41
+    adc_averaging: 16
+    max_current: 8.192A
+    shunt_resistance: 0.005ohm
+    update_interval: 60s
+    bus_voltage:
+      id: battery_voltage
+      name: "Battery Voltage"
+    current:
+      id: battery_current
+      name: "Battery Current"
+
+  - platform: template
+    id: out_temp
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          char buf[12]; snprintf(buf, sizeof(buf), "%.1f", x);
+          lv_label_set_text(id(lbl_temp), buf);
+          // LVGL align_to is one-shot: re-place °F now the number's width changed
+          lv_obj_update_layout(id(lbl_temp));
+          lv_obj_align_to(id(lbl_temp_unit), id(lbl_temp), LV_ALIGN_OUT_RIGHT_TOP, 6, 28);
+          // tint by temperature
+          uint32_t c;
+          if      (x < 10)  c = 0x5E9BFF;   // bitter cold: deep blue
+          else if (x < 32)  c = 0x8FC3FF;   // freezing: light blue
+          else if (x < 50)  c = 0xCDE6FF;   // chilly: icy white
+          else if (x < 75)  c = 0xFFFFFF;   // mild: white
+          else if (x < 90)  c = 0xFFB347;   // warm: orange
+          else              c = 0xFF6B5A;   // hot: red
+          lv_obj_set_style_text_color(id(lbl_temp), lv_color_hex(c), 0);
+          lv_obj_set_style_text_color(id(lbl_temp_unit), lv_color_hex(c), 0);
+
+  - platform: template
+    id: day_rain
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          char buf[12]; snprintf(buf, sizeof(buf), "%.2f", x);
+          lv_label_set_text(id(lbl_rain), buf);
+          lv_obj_update_layout(id(lbl_rain));
+          lv_obj_align_to(id(lbl_rain_unit), id(lbl_rain), LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -20);
+
+  - platform: template
+    id: rain_rate
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          char buf[12]; snprintf(buf, sizeof(buf), "%.2f", x);
+          lv_label_set_text(id(lbl_rate), buf);
+          lv_obj_update_layout(id(lbl_rate));
+          lv_obj_align_to(id(lbl_rate_unit), id(lbl_rate), LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -20);
+
+  - platform: template
+    id: wind_speed
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          char buf[16]; snprintf(buf, sizeof(buf), "%.0f mph", x);
+          lv_label_set_text(id(lbl_wind), buf);
+
+  - platform: template
+    id: out_hum
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          char buf[12]; snprintf(buf, sizeof(buf), "%.0f %%", x);
+          lv_label_set_text(id(lbl_hum), buf);
+
+  - platform: template
+    id: in_temp
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          char buf[16]; snprintf(buf, sizeof(buf), "%.1f °F", x);
+          lv_label_set_text(id(lbl_indoor), buf);
+
+  - platform: template
+    id: baro
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          char buf[12]; snprintf(buf, sizeof(buf), "%.2f", x);
+          lv_label_set_text(id(lbl_baro), buf);
+          lv_obj_update_layout(id(lbl_baro));
+          lv_obj_align_to(id(lbl_baro_arrow), id(lbl_baro), LV_ALIGN_OUT_RIGHT_MID, 8, 0);
+
+  # 3-hour barometer change, computed here from 10-minute samples (interval
+  # below). No arrow until the Tab5 has been up 3 hours.
+  - platform: template
+    id: baro_trend
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          // 3-hour change: >= +0.02 inHg rising, <= -0.02 falling, else steady
+          if (x >= 0.02)       { lv_label_set_text(id(lbl_baro_arrow), LV_SYMBOL_UP);
+                                 lv_obj_set_style_text_color(id(lbl_baro_arrow), lv_color_hex(0x7CD992), 0); }
+          else if (x <= -0.02) { lv_label_set_text(id(lbl_baro_arrow), LV_SYMBOL_DOWN);
+                                 lv_obj_set_style_text_color(id(lbl_baro_arrow), lv_color_hex(0xFFB347), 0); }
+          else                 { lv_label_set_text(id(lbl_baro_arrow), LV_SYMBOL_RIGHT);
+                                 lv_obj_set_style_text_color(id(lbl_baro_arrow), lv_color_hex(0x8899AA), 0); }
+
+  # UV index (Ambient WS2000 via weewx-scw), colored by the EPA UV scale
+  - platform: template
+    id: uv_index
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          id(last_uv_ms) = millis();
+          char buf[12]; snprintf(buf, sizeof(buf), "%.1f", x);
+          lv_label_set_text(id(lbl_uv), buf);
+          uint32_t c;
+          if      (x < 3)  c = 0x7CD992;   // low: green
+          else if (x < 6)  c = 0xFFE066;   // moderate: yellow
+          else if (x < 8)  c = 0xFFB347;   // high: orange
+          else if (x < 11) c = 0xFF6B5A;   // very high: red
+          else             c = 0xC59BFF;   // extreme: violet
+          lv_obj_set_style_text_color(id(lbl_uv), lv_color_hex(c), 0);
+
+  # Solar radiation, W/m²
+  - platform: template
+    id: solar
+    update_interval: never
+    on_value:
+      - lambda: |-
+          if (isnan(x)) return;
+          id(last_uv_ms) = millis();
+          char buf[12]; snprintf(buf, sizeof(buf), "%.0f", x);
+          lv_label_set_text(id(lbl_solar), buf);
+          lv_obj_update_layout(id(lbl_solar));
+          lv_obj_align_to(id(lbl_solar_unit), id(lbl_solar), LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -6);
+
+  # Heartbeat: weewx publishes every 10 s; drives the freshness dot.
+  # x = the message's own dateTime (epoch). The loop message is retained, so
+  # freshness is judged by that time, not by when the message arrived.
+  - platform: template
+    id: wx_datetime
+    update_interval: never
+    on_value:
+      - lambda: |-
+          id(last_wx_epoch) = (uint32_t) x;
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) return;
+          int h = t.hour % 12; if (h == 0) h = 12;
+          char buf[32];
+          snprintf(buf, sizeof(buf), "updated %d:%02d:%02d %s", h, t.minute, t.second, t.hour < 12 ? "AM" : "PM");
+          lv_label_set_text(id(lbl_updated), buf);
+          lv_obj_update_layout(id(lbl_updated));
+          lv_obj_align_to(id(dot_fresh), id(lbl_updated), LV_ALIGN_OUT_LEFT_MID, -10, 0);
+
+text_sensor:
+  - platform: mqtt_subscribe
+    id: radar_updated
+    topic: radar/updated
+    on_value:
+      - lambda: |-
+          uint32_t ts = strtoul(x.c_str(), nullptr, 10);
+          if (ts == 0 || ts == id(radar_ts)) return;
+          id(radar_pending_ts) = ts;
+      - if:
+          condition:
+            lambda: 'return id(radar_pending_ts) != id(radar_ts);'
+          then:
+            - script.execute: radar_refresh
+
+  - platform: mqtt_subscribe
+    id: radar_frames
+    topic: radar/frames
+    on_value:
+      - lambda: |-
+          int n = atoi(x.c_str());
+          if (n >= 1 && n <= 10) id(radar_n) = n;
+
+  # Sunrise/sunset share one footer line (the tiles hold UV + solar instead)
+  - platform: sun
+    id: sunrise_txt
+    type: sunrise
+    format: "%I:%M"
+    on_value:
+      - script.execute: update_sun_line
+  - platform: sun
+    id: sunset_txt
+    type: sunset
+    format: "%I:%M"
+    on_value:
+      - script.execute: update_sun_line
+
+interval:
+  # radar animation: 200 ms per frame, 1.5 s pause on the newest (like NWS)
+  - interval: 200ms
+    then:
+      - lambda: |-
+          if (!id(radar_loaded) || id(radar_busy)) return;
+          if (id(radar_hold) > 0) { id(radar_hold)--; return; }
+          static online_image::OnlineImage *const frames[10] = {
+            id(radar_f0), id(radar_f1), id(radar_f2), id(radar_f3), id(radar_f4),
+            id(radar_f5), id(radar_f6), id(radar_f7), id(radar_f8), id(radar_f9)};
+          int n = id(radar_n);
+          id(radar_frame) = (id(radar_frame) + 1) % n;
+          int idx = 10 - n + id(radar_frame);     // the newest n of the 10 slots
+          lv_image_set_src(id(radar_img), frames[idx]->get_lv_image_dsc());
+          if (id(radar_frame) == n - 1) id(radar_hold) = 7;
+
+  - interval: 5s
+    then:
+      - lambda: |-
+          // radar caption turns orange when the loop on screen is over 20 min old
+          auto now = id(sntp_time).now();
+          if (now.is_valid() && id(radar_ts) != 0 && now.timestamp - (time_t) id(radar_ts) > 20 * 60)
+            lv_obj_set_style_text_color(id(lbl_radar_caption), lv_color_hex(0xFFB347), 0);
+      - lambda: |-
+          // green while the newest loop message is under 60 s old (by its own dateTime)
+          auto now = id(sntp_time).now();
+          bool fresh = now.is_valid() && id(last_wx_epoch) != 0 &&
+                       now.timestamp - (time_t) id(last_wx_epoch) < 60;
+          lv_obj_set_style_bg_color(id(dot_fresh), lv_color_hex(fresh ? 0x3DDC84 : 0xFF4D4D), 0);
+      - lambda: |-
+          // UV/solar come from the Ambient cloud; blank them if none for 15 min
+          if (id(last_uv_ms) != 0 && millis() - id(last_uv_ms) > 15 * 60 * 1000) {
+            lv_label_set_text(id(lbl_uv), "--");
+            lv_obj_set_style_text_color(id(lbl_uv), lv_color_hex(0xE8EEF4), 0);
+            lv_label_set_text(id(lbl_solar), "--");
+            lv_obj_update_layout(id(lbl_solar));
+            lv_obj_align_to(id(lbl_solar_unit), id(lbl_solar), LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -6);
+            id(last_uv_ms) = 0;
+          }
+
+  # barometer trend: a sample every 10 min; trend = newest minus 3 h ago
+  - interval: 10min
+    then:
+      - lambda: |-
+          static float ring[19];
+          static int count = 0, head = 0;
+          float b = id(baro).state;
+          if (isnan(b)) return;
+          ring[head] = b;
+          head = (head + 1) % 19;
+          if (count < 19) count++;
+          if (count == 19) {
+            // oldest sample (3 h ago) sits at head after the advance
+            id(baro_trend).publish_state(b - ring[head]);
+          }
+
+# ---------------------------------------------------------------------------
+# Screen: landscape 1280x720. Left 640 = radar, right 640 = numbers
+# ---------------------------------------------------------------------------
+lvgl:
+  displays: tab5_display
+  touchscreens: touch
+  buffer_size: 100%
+  rotation: 90            # landscape 1280x720 (must be here, not in display:)
+  style_definitions:
+    - id: st_label
+      text_font: f_label
+      text_color: 0x8899AA
+      text_letter_space: 2
+    - id: st_value
+      text_font: f_value
+      text_color: 0xE8EEF4
+  pages:
+    - id: main_page
+      bg_color: 0x0E1621
+      widgets:
+        # ---------------- left: radar ----------------
+        - label:
+            x: 20
+            y: 12
+            text: "KTBW RADAR (TAMPA BAY)"
+            styles: st_label
+        - obj:
+            id: radar_box
+            x: 18
+            y: 48
+            width: 604
+            height: 554
+            bg_color: 0x0A1018
+            border_color: 0x22303F
+            border_width: 2
+            radius: 6
+            pad_all: 0
+            scrollable: false
+            widgets:
+              - image:
+                  id: radar_img
+                  align: CENTER
+                  src: radar_f9
+                  hidden: true
+              - label:
+                  id: lbl_radar_wait
+                  align: CENTER
+                  text: "loading radar..."
+                  text_font: f_mid
+                  text_color: 0x4A5A6A
+        - label:
+            id: lbl_radar_caption
+            x: 20
+            y: 612
+            text: "waiting for radar"
+            text_font: f_label
+            text_color: 0x6A7A8A
+        # Credit asked for by NWS when its data is shown (public domain, no fee).
+        - label:
+            id: lbl_radar_credit
+            x: 20
+            y: 664
+            text: "Radar: NOAA / National Weather Service - radar.weather.gov"
+            text_font: f_small
+            text_color: 0x4A5A6A
+
+        # ---------------- right: header ----------------
+        - label:
+            x: 670
+            y: 10
+            text: "Sanibel"
+            text_font: f_header
+            text_color: 0xA0B4C8
+        - label:
+            id: lbl_date
+            x: 900
+            y: 10
+            text: ""
+            text_font: f_header
+            text_color: 0xA0B4C8
+        - label:
+            id: lbl_clock
+            align: TOP_RIGHT
+            x: -20
+            y: 10
+            text: "--:--"
+            text_font: f_header
+            text_color: 0xFFFFFF
+
+        # ---------------- outside temperature ----------------
+        - label:
+            x: 680
+            y: 52
+            text: "OUTSIDE"
+            styles: st_label
+        - label:
+            id: lbl_temp
+            x: 668
+            y: 62
+            text: "--.-"
+            text_font: f_temp
+            text_color: 0xFFFFFF
+        - label:
+            id: lbl_temp_unit
+            align_to:
+              id: lbl_temp
+              align: OUT_RIGHT_TOP
+              x: 6
+              y: 28
+            text: "°F"
+            text_font: f_unit
+            text_color: 0xFFFFFF
+        - obj:
+            x: 670
+            y: 282
+            width: 590
+            height: 2
+            bg_color: 0x22303F
+            border_width: 0
+            radius: 0
+
+        # ---------------- rain today ----------------
+        - label:
+            x: 680
+            y: 296
+            text: "RAIN TODAY"
+            styles: st_label
+        - label:
+            x: 975
+            y: 296
+            text: "RAIN RATE"
+            styles: st_label
+        - label:
+            id: lbl_rain
+            x: 670
+            y: 318
+            text: "-.--"
+            text_font: f_rain
+            text_color: 0x4FC3F7
+        - label:
+            id: lbl_rain_unit
+            align_to:
+              id: lbl_rain
+              align: OUT_RIGHT_BOTTOM
+              x: 6
+              y: -20
+            text: "in"
+            text_font: f_mid
+            text_color: 0x81D4FA
+        - label:
+            id: lbl_rate
+            x: 965
+            y: 318
+            text: "-.--"
+            text_font: f_rain
+            text_color: 0x4FC3F7
+        - label:
+            id: lbl_rate_unit
+            align_to:
+              id: lbl_rate
+              align: OUT_RIGHT_BOTTOM
+              x: 6
+              y: -20
+            text: "in/hr"
+            text_font: f_mid
+            text_color: 0x81D4FA
+        - obj:
+            x: 670
+            y: 476
+            width: 590
+            height: 2
+            bg_color: 0x22303F
+            border_width: 0
+            radius: 0
+
+        # ---------------- small tiles (3 x 2) ----------------
+        - label: { x: 680,  y: 492, text: "WIND",      styles: st_label }
+        - label: { x: 880,  y: 492, text: "HUMIDITY",  styles: st_label }
+        - label: { x: 1080, y: 492, text: "BAROMETER", styles: st_label }
+        - label: { id: lbl_wind,  x: 680, y: 516, text: "--", styles: st_value }
+        - label: { id: lbl_hum,   x: 880, y: 516, text: "--", styles: st_value }
+        - label: { id: lbl_baro,  x: 1080, y: 516, text: "--.--", styles: st_value }
+        - label:
+            id: lbl_baro_arrow
+            align_to:
+              id: lbl_baro
+              align: OUT_RIGHT_MID
+              x: 8
+            text: ""
+            text_font: montserrat_28
+            text_color: 0x8899AA
+
+        # Sanibel: UV + solar take the sunrise/sunset tiles (those moved to the footer)
+        - label: { x: 680,  y: 580, text: "UV INDEX", styles: st_label }
+        - label: { x: 880,  y: 580, text: "SOLAR",    styles: st_label }
+        - label: { x: 1080, y: 580, text: "INDOOR",   styles: st_label }
+        - label: { id: lbl_uv,     x: 680, y: 604, text: "--", styles: st_value }
+        - label: { id: lbl_solar,  x: 880, y: 604, text: "--", styles: st_value }
+        - label:
+            id: lbl_solar_unit
+            align_to:
+              id: lbl_solar
+              align: OUT_RIGHT_BOTTOM
+              x: 6
+              y: -6
+            text: "W/m²"
+            text_font: f_solar_unit
+            text_color: 0x8899AA
+        - label: { id: lbl_indoor, x: 1080, y: 604, text: "--", styles: st_value }
+
+        # ---------------- footer: sun times (left), freshness (right) ----------------
+        - label:
+            id: lbl_sun
+            align: BOTTOM_LEFT
+            x: 680
+            y: -14
+            text: "SUNRISE --    SUNSET --"
+            text_font: f_label
+            text_color: 0x8899AA
+        - label:
+            id: lbl_updated
+            align: BOTTOM_RIGHT
+            x: -20
+            y: -14
+            text: "waiting for data"
+            text_font: f_label
+            text_color: 0x8899AA
+        - obj:
+            id: dot_fresh
+            align_to:
+              id: lbl_updated
+              align: OUT_LEFT_MID
+              x: -10
+            width: 14
+            height: 14
+            radius: 7
+            border_width: 0
+            bg_color: 0xFF4D4D
